@@ -962,7 +962,9 @@ impl ImageCache {
             let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
             key_of(&[&"dirpathL", &dir, &&*e.name, &e.modified_ms, &e.attrs, &key_size, &generation])
         } else if per_file {
-            file_picture_key(urgent && wants_thumb, dir, &e.name, &e.modified_ms, key_size)
+            // (whether the file is online-only too: once it is downloaded, its size and time are the same, and the type's icon a
+            // placeholder fell back to was kept in its place, issue 1745)
+            file_picture_key(urgent && wants_thumb, dir, &e.name, &(e.modified_ms, cloud), key_size)
         } else if e.is_dir() {
             key_of(&[&"dirL", &key_size])
         } else {
