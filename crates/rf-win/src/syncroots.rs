@@ -113,13 +113,12 @@ fn roots_with_thumbnails() -> Vec<PathBuf> {
     let Some(sid) = crate::dock::startuser::current_sid() else { return Vec::new() };
     let Ok(root) = windows_registry::LOCAL_MACHINE.open(KEY) else { return Vec::new() };
     let Ok(ids) = root.keys() else { return Vec::new() };
-    let classes = windows_registry::CLASSES_ROOT.open("CLSID").ok();
     let mut out = Vec::new();
     for id in ids {
         let Ok(key) = root.open(&id) else { continue };
-        let handler = key.get_string("ThumbnailProvider").ok().map(|c| c.trim().to_string());
-        // (only a class that is registered: a provider that was uninstalled can leave the value behind)
-        if !handler.is_some_and(|c| c.starts_with('{') && classes.as_ref().is_some_and(|k| k.open(&c).is_ok())) {
+        // (the class is not looked up under HKCR\CLSID: OneDrive is a packaged app and registers its classes in its package, not
+        // there. A value an uninstalled provider left behind does no harm: without its provider no placeholder can be downloaded.)
+        if !key.get_string("ThumbnailProvider").is_ok_and(|c| c.trim().starts_with('{')) {
             continue;
         }
         let Ok(path) = key.open("UserSyncRoots").and_then(|u| u.get_string(&sid)) else { continue };
