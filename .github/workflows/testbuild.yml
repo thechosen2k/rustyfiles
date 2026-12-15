@@ -1,0 +1,28 @@
+name: Test build x64
+
+# Only in this fork's test branch, never in the pull request: builds the x64 release of the branch and offers it as a download,
+# to try the change on a PC without the Rust toolchain and Visual Studio's build tools.
+on:
+  push:
+    branches: [cloud-thumbnails-testbuild]
+  workflow_dispatch:
+
+jobs:
+  build-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-x64
+      - name: Release build (x64)
+        run: cargo build --release -p rf-app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-x64-cloud-thumbnails
+          path: |
+            target/release/rustyfiles.exe
+            target/release/directlook.exe
+            LICENSE
+          if-no-files-found: error
