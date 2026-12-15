@@ -380,7 +380,20 @@ fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
         unsafe { handler.GetThumbnail(size, &mut hbmp, &mut alpha) }?;
         Ok(hbmp)
     };
-    match provider() {
+    // The handler answers E_PENDING at first: it has started to fetch the picture from the provider's server and wants to be asked
+    // again (issue 1745: every first answer of OneDrive's was this). Asked again a few times, less often each time, well within
+    // `thumb_limit::LIMIT`.
+    // (E_PENDING: its constant lives in the Urlmon bindings, which the workspace does not build)
+    const E_PENDING: windows::core::HRESULT = windows::core::HRESULT(0x8000000A_u32 as i32);
+    let mut answer = provider();
+    for wait_ms in [150, 300, 600, 1000, 1500] {
+        if !answer.as_ref().is_err_and(|e| e.code() == E_PENDING) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        answer = provider();
+    }
+    match answer {
         Ok(hbmp) if !hbmp.is_invalid() => {
             let r = hbitmap_to_bgra(hbmp).ok();
             unsafe {
