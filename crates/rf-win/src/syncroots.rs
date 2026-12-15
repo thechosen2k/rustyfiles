@@ -94,6 +94,51 @@ pub fn list() -> Vec<SyncRoot> {
     out
 }
 
+/// Whether the provider of the sync root that holds `path` registered a thumbnail handler with Windows (issue 1745): then the
+/// shell asks that handler for a placeholder's picture, and it answers from the provider's server without downloading the file.
+/// OneDrive does. A sync client registers the handler's class as the `ThumbnailProvider` value of its root's key, beside
+/// `NamespaceCLSID`. The roots are read from the registry once a minute at most.
+pub fn provides_thumbnails(path: &std::path::Path) -> bool {
+    use parking_lot::Mutex;
+    static ROOTS: Mutex<Option<(std::time::Instant, Vec<PathBuf>)>> = Mutex::new(None);
+    let mut roots = ROOTS.lock();
+    if roots.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(60)) {
+        *roots = Some((std::time::Instant::now(), roots_with_thumbnails()));
+    }
+    roots.as_ref().is_some_and(|(_, r)| is_under_any(path, r))
+}
+
+/// This account's sync roots whose key names a registered thumbnail handler.
+fn roots_with_thumbnails() -> Vec<PathBuf> {
+    let Some(sid) = crate::dock::startuser::current_sid() else { return Vec::new() };
+    let Ok(root) = windows_registry::LOCAL_MACHINE.open(KEY) else { return Vec::new() };
+    let Ok(ids) = root.keys() else { return Vec::new() };
+    let classes = windows_registry::CLASSES_ROOT.open("CLSID").ok();
+    let mut out = Vec::new();
+    for id in ids {
+        let Ok(key) = root.open(&id) else { continue };
+        let handler = key.get_string("ThumbnailProvider").ok().map(|c| c.trim().to_string());
+        // (only a class that is registered: a provider that was uninstalled can leave the value behind)
+        if !handler.is_some_and(|c| c.starts_with('{') && classes.as_ref().is_some_and(|k| k.open(&c).is_ok())) {
+            continue;
+        }
+        let Ok(path) = key.open("UserSyncRoots").and_then(|u| u.get_string(&sid)) else { continue };
+        out.push(PathBuf::from(crate::localized::expand_env(&path)));
+    }
+    log::debug!("sync roots with a thumbnail provider: {out:?}");
+    out
+}
+
+/// Whether `path` is one of `roots` or inside one, the letters' case aside (Windows' paths). Pure.
+fn is_under_any(path: &std::path::Path, roots: &[PathBuf]) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let p = norm(path);
+    roots.iter().any(|r| {
+        let r = norm(r);
+        !r.is_empty() && (p == r || p.strip_prefix(&r).is_some_and(|rest| rest.starts_with('\\')))
+    })
+}
+
 const NAMESPACE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
 
 /// The folders a sync client pinned to Explorer's navigation pane itself, outside the Cloud Files API: each is a CLSID under this
@@ -184,6 +229,18 @@ mod tests {
         // a root without an item of its own leaves every pinned folder where it was
         let bare = [place("pCloud", r"P:\", None)];
         assert_eq!(without_root_items(vec![place("Box", r"C:\Users\a\Box", Some("{22222222-2222-3333-4444-555555555555}"))], &bare).len(), 1);
+    }
+
+    #[test]
+    fn a_file_is_under_a_root_whatever_the_case_of_its_letters() {
+        let roots = [PathBuf::from(r"C:\Users\SP\OneDrive"), PathBuf::from(r"D:\Proton Drive\")];
+        assert!(is_under_any(std::path::Path::new(r"c:\users\sp\onedrive\Pictures\Camera Roll\a.jpg"), &roots));
+        assert!(is_under_any(std::path::Path::new(r"C:\Users\SP\OneDrive"), &roots));
+        assert!(is_under_any(std::path::Path::new(r"D:\Proton Drive\x.png"), &roots));
+        // a folder whose name only begins like a root's is not inside it
+        assert!(!is_under_any(std::path::Path::new(r"C:\Users\SP\OneDrive - Firma\a.jpg"), &roots));
+        assert!(!is_under_any(std::path::Path::new(r"C:\Users\SP\Pictures\a.jpg"), &roots));
+        assert!(!is_under_any(std::path::Path::new(r"C:\a.jpg"), &[]));
     }
 
     #[test]
