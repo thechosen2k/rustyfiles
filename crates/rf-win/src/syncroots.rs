@@ -94,22 +94,23 @@ pub fn list() -> Vec<SyncRoot> {
     out
 }
 
-/// Whether the provider of the sync root that holds `path` registered a thumbnail handler with Windows (issue 1745): then the
-/// shell asks that handler for a placeholder's picture, and it answers from the provider's server without downloading the file.
-/// OneDrive does. A sync client registers the handler's class as the `ThumbnailProvider` value of its root's key, beside
-/// `NamespaceCLSID`. The roots are read from the registry once a minute at most.
-pub fn provides_thumbnails(path: &std::path::Path) -> bool {
+/// The thumbnail handler that the provider of the sync root holding `path` registered with Windows (issue 1745), if it did: it
+/// makes a placeholder's picture from the provider's server without downloading the file. OneDrive registers one. A sync client
+/// names the handler's class in the `ThumbnailProvider` value of its root's key, beside `NamespaceCLSID`. The roots are read from
+/// the registry once a minute at most.
+pub fn thumbnail_provider(path: &std::path::Path) -> Option<windows::core::GUID> {
     use parking_lot::Mutex;
-    static ROOTS: Mutex<Option<(std::time::Instant, Vec<PathBuf>)>> = Mutex::new(None);
+    static ROOTS: Mutex<Option<(std::time::Instant, Vec<(PathBuf, windows::core::GUID)>)>> = Mutex::new(None);
     let mut roots = ROOTS.lock();
     if roots.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(60)) {
         *roots = Some((std::time::Instant::now(), roots_with_thumbnails()));
     }
-    roots.as_ref().is_some_and(|(_, r)| is_under_any(path, r))
+    let (_, roots) = roots.as_ref()?;
+    roots.iter().find(|(root, _)| is_under_any(path, std::slice::from_ref(root))).map(|(_, clsid)| *clsid)
 }
 
 /// This account's sync roots whose key names a registered thumbnail handler.
-fn roots_with_thumbnails() -> Vec<PathBuf> {
+fn roots_with_thumbnails() -> Vec<(PathBuf, windows::core::GUID)> {
     let Some(sid) = crate::dock::startuser::current_sid() else { return Vec::new() };
     let Ok(root) = windows_registry::LOCAL_MACHINE.open(KEY) else { return Vec::new() };
     let Ok(ids) = root.keys() else { return Vec::new() };
@@ -118,14 +119,17 @@ fn roots_with_thumbnails() -> Vec<PathBuf> {
         let Ok(key) = root.open(&id) else { continue };
         // (the class is not looked up under HKCR\CLSID: OneDrive is a packaged app and registers its classes in its package, not
         // there. A value an uninstalled provider left behind does no harm: without its provider no placeholder can be downloaded.)
-        if !key.get_string("ThumbnailProvider").is_ok_and(|c| c.trim().starts_with('{')) {
-            continue;
-        }
+        let Some(clsid) = key.get_string("ThumbnailProvider").ok().and_then(|c| parse_clsid(&c)) else { continue };
         let Ok(path) = key.open("UserSyncRoots").and_then(|u| u.get_string(&sid)) else { continue };
-        out.push(PathBuf::from(crate::localized::expand_env(&path)));
+        out.push((PathBuf::from(crate::localized::expand_env(&path)), clsid));
     }
     log::debug!("sync roots with a thumbnail provider: {out:?}");
     out
+}
+
+/// A class as the registry writes it, `{021E4F06-9DCC-49AD-88CF-ECC2DA314C8A}`. Pure.
+fn parse_clsid(text: &str) -> Option<windows::core::GUID> {
+    windows::core::GUID::try_from(text.trim().trim_start_matches('{').trim_end_matches('}')).ok()
 }
 
 /// Whether `path` is one of `roots` or inside one, the letters' case aside (Windows' paths). Pure.
@@ -228,6 +232,16 @@ mod tests {
         // a root without an item of its own leaves every pinned folder where it was
         let bare = [place("pCloud", r"P:\", None)];
         assert_eq!(without_root_items(vec![place("Box", r"C:\Users\a\Box", Some("{22222222-2222-3333-4444-555555555555}"))], &bare).len(), 1);
+    }
+
+    #[test]
+    fn a_class_is_read_as_the_registry_writes_it() {
+        let onedrive = parse_clsid("{021E4F06-9DCC-49AD-88CF-ECC2DA314C8A}").expect("OneDrive's thumbnail handler");
+        assert_eq!(onedrive.data1, 0x021E4F06);
+        assert_eq!(onedrive.data4, [0x88, 0xCF, 0xEC, 0xC2, 0xDA, 0x31, 0x4C, 0x8A]);
+        assert_eq!(parse_clsid(" {021e4f06-9dcc-49ad-88cf-ecc2da314c8a} "), Some(onedrive), "spaces and small letters");
+        assert_eq!(parse_clsid(""), None);
+        assert_eq!(parse_clsid("not a class"), None);
     }
 
     #[test]

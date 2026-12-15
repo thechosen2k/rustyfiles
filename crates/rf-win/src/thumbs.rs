@@ -340,42 +340,61 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
 
 /// A cloud placeholder's picture without reading the file (issue 1745). Blocking, so only from a worker (see [`get_image`]).
 ///
-/// First the picture Windows already keeps in its thumbnail cache (`SIIGBF_INCACHEONLY`: File Explorer made it, or the provider
-/// handed it over before): that never reaches the file. Then, only for a file under a sync root whose provider registered a
-/// thumbnail handler (OneDrive does), the shell is asked as File Explorer asks it: the provider's handler answers with the picture
-/// it keeps on its server, and the file stays in the cloud. A file under any other root keeps its icon: there the shell would hand
-/// the question to the type's own handler, and that one reads the file.
+/// First the picture Windows already keeps in its thumbnail cache (`SIIGBF_INCACHEONLY`: File Explorer made it before): that never
+/// reaches the file. Then the thumbnail handler the sync root's provider registered (OneDrive does), asked directly, as File
+/// Explorer asks it: it answers with the picture the provider keeps on its server, and the file stays in the cloud. The shell's own
+/// call cannot do this: for a file that is not on this PC it answers `WTS_E_DATAFILEUNAVAILABLE` without asking the provider. A file
+/// under a root without such a handler keeps its icon.
 fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
+    use windows::Win32::Graphics::Gdi::HBITMAP;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{IInitializeWithItem, IShellItem, IThumbnailProvider, WTS_ALPHATYPE};
+    use windows::core::Interface;
     ensure_com();
     let w = wide(path);
+    let started = std::time::Instant::now();
     let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
     let sz = SIZE { cx: size as i32, cy: size as i32 };
-    let picture = |flags: SIIGBF| -> Option<Bgra> {
-        let started = std::time::Instant::now();
-        let hbmp = match unsafe { factory.GetImage(sz, flags) } {
-            Ok(h) => h,
-            Err(e) => {
-                log::debug!("cloud picture: {} flags {:#x}: {e} after {:?}", path.display(), flags.0, started.elapsed());
-                return None;
+    let in_cache = SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0 | SIIGBF_INCACHEONLY.0);
+    match unsafe { factory.GetImage(sz, in_cache) } {
+        Ok(hbmp) => {
+            let r = hbitmap_to_bgra(hbmp).ok();
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
             }
-        };
-        log::debug!("cloud picture: {} flags {:#x}: a picture after {:?}", path.display(), flags.0, started.elapsed());
-        let r = hbitmap_to_bgra(hbmp).ok();
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            log::debug!("cloud picture: {} from Windows' cache after {:?}", path.display(), started.elapsed());
+            return r;
         }
-        r
-    };
-    let thumb = SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0;
-    if let Some(b) = picture(SIIGBF(thumb | SIIGBF_INCACHEONLY.0)) {
-        return Some(b);
+        Err(e) => log::debug!("cloud picture: {} not in Windows' cache ({e})", path.display()),
     }
-    if !crate::syncroots::provides_thumbnails(path) {
+    let Some(clsid) = crate::syncroots::thumbnail_provider(path) else {
         log::debug!("cloud picture: no thumbnail provider for {}, its icon stays", path.display());
         return None;
+    };
+    let provider = || -> windows::core::Result<HBITMAP> {
+        let item: IShellItem = factory.cast()?;
+        let handler: IThumbnailProvider = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) }?;
+        // (read only: STGM_READ)
+        unsafe { handler.cast::<IInitializeWithItem>()?.Initialize(&item, 0) }?;
+        let (mut hbmp, mut alpha) = (HBITMAP::default(), WTS_ALPHATYPE::default());
+        unsafe { handler.GetThumbnail(size, &mut hbmp, &mut alpha) }?;
+        Ok(hbmp)
+    };
+    match provider() {
+        Ok(hbmp) if !hbmp.is_invalid() => {
+            let r = hbitmap_to_bgra(hbmp).ok();
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            }
+            log::debug!("cloud picture: {} from the provider after {:?}", path.display(), started.elapsed());
+            r
+        }
+        Ok(_) => None,
+        Err(e) => {
+            log::debug!("cloud picture: {}: the provider gave no picture ({e}) after {:?}", path.display(), started.elapsed());
+            None
+        }
     }
-    // asked as File Explorer asks for it: the provider's handler answers with the picture from its server
-    picture(SIIGBF(thumb))
 }
 
 /// The picture types every PC can show, which our own decoders read without Windows' codecs. Pure.
