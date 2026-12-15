@@ -192,7 +192,13 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     // thumbnail handlers would read the file, and reading it downloads it. Its picture comes from Windows' cache or its provider.
     if !matches!(kind, Kind::Icon) && is_online_only_path(path) {
         let p = path.to_path_buf();
-        let picture = thumb_limit::run(path, move || cloud_picture(&p, size)).ok().flatten();
+        let picture = match thumb_limit::run(path, move || cloud_picture(&p, size)) {
+            Ok(picture) => picture,
+            Err(why) => {
+                log::warn!("cloud picture: the shell gave no answer for {} ({why:?})", path.display());
+                None
+            }
+        };
         return match (picture, kind) {
             (Some(b), _) => Ok(b),
             (None, Kind::ThumbnailOnly) => Err(anyhow::anyhow!("no cloud picture for {}", path.display())),
@@ -345,7 +351,15 @@ fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
     let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
     let sz = SIZE { cx: size as i32, cy: size as i32 };
     let picture = |flags: SIIGBF| -> Option<Bgra> {
-        let hbmp = unsafe { factory.GetImage(sz, flags) }.ok()?;
+        let started = std::time::Instant::now();
+        let hbmp = match unsafe { factory.GetImage(sz, flags) } {
+            Ok(h) => h,
+            Err(e) => {
+                log::debug!("cloud picture: {} flags {:#x}: {e} after {:?}", path.display(), flags.0, started.elapsed());
+                return None;
+            }
+        };
+        log::debug!("cloud picture: {} flags {:#x}: a picture after {:?}", path.display(), flags.0, started.elapsed());
         let r = hbitmap_to_bgra(hbmp).ok();
         unsafe {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
