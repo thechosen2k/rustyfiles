@@ -341,8 +341,8 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
 /// A cloud placeholder's picture without reading the file (issue 1745). Blocking, so only from a worker (see [`get_image`]).
 ///
 /// First the picture Windows already keeps in its thumbnail cache (`SIIGBF_INCACHEONLY`: File Explorer made it before): that never
-/// reaches the file. Then the thumbnail handler the sync root's provider registered (OneDrive does), asked directly, as File
-/// Explorer asks it: it answers with the picture the provider keeps on its server, and the file stays in the cloud. The shell's own
+/// reaches the file. Then the thumbnail handler the sync root's provider registered (OneDrive does), asked directly: it fetches the
+/// picture the provider keeps on its server into that cache, and the file stays in the cloud. The shell's own
 /// call cannot do this: for a file that is not on this PC it answers `WTS_E_DATAFILEUNAVAILABLE` without asking the provider. A file
 /// under a root without such a handler keeps its icon.
 fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
@@ -356,17 +356,19 @@ fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
     let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
     let sz = SIZE { cx: size as i32, cy: size as i32 };
     let in_cache = SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0 | SIIGBF_INCACHEONLY.0);
-    match unsafe { factory.GetImage(sz, in_cache) } {
-        Ok(hbmp) => {
-            let r = hbitmap_to_bgra(hbmp).ok();
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(hbmp.0));
-            }
-            log::debug!("cloud picture: {} from Windows' cache after {:?}", path.display(), started.elapsed());
-            return r;
+    let from_cache = || -> Option<Bgra> {
+        let hbmp = unsafe { factory.GetImage(sz, in_cache) }.ok()?;
+        let r = hbitmap_to_bgra(hbmp).ok();
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
         }
-        Err(e) => log::debug!("cloud picture: {} not in Windows' cache ({e})", path.display()),
+        r
+    };
+    if let Some(b) = from_cache() {
+        log::debug!("cloud picture: {} from Windows' cache after {:?}", path.display(), started.elapsed());
+        return Some(b);
     }
+    log::debug!("cloud picture: {} not in Windows' cache", path.display());
     let Some(clsid) = crate::syncroots::thumbnail_provider(path) else {
         log::debug!("cloud picture: no thumbnail provider for {}, its icon stays", path.display());
         return None;
@@ -380,17 +382,21 @@ fn cloud_picture(path: &Path, size: u32) -> Option<Bgra> {
         unsafe { handler.GetThumbnail(size, &mut hbmp, &mut alpha) }?;
         Ok(hbmp)
     };
-    // The handler answers E_PENDING at first: it has started to fetch the picture from the provider's server and wants to be asked
-    // again (issue 1745: every first answer of OneDrive's was this). Asked again a few times, less often each time, well within
-    // `thumb_limit::LIMIT`.
+    // The handler answers E_PENDING (issue 1745: every answer of OneDrive's was this): it has started to fetch the picture from
+    // the provider's server, and it hands it to Windows' thumbnail cache, not to us. So the cache is asked again a few times, less
+    // often each time, and the handler with it; well within `thumb_limit::LIMIT`. A picture that comes later is there the next time.
     // (E_PENDING: its constant lives in the Urlmon bindings, which the workspace does not build)
     const E_PENDING: windows::core::HRESULT = windows::core::HRESULT(0x8000000A_u32 as i32);
     let mut answer = provider();
-    for wait_ms in [150, 300, 600, 1000, 1500] {
+    for wait_ms in [250, 500, 1000, 1500, 2000] {
         if !answer.as_ref().is_err_and(|e| e.code() == E_PENDING) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        if let Some(b) = from_cache() {
+            log::debug!("cloud picture: {} from Windows' cache, as the provider put it there, after {:?}", path.display(), started.elapsed());
+            return Some(b);
+        }
         answer = provider();
     }
     match answer {
