@@ -26,3 +26,11 @@ jobs:
             target/release/directlook.exe
             LICENSE
           if-no-files-found: error
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests of the app
+        run: cargo test -p rf-app -p rf-core
