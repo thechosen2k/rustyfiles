@@ -8234,7 +8234,7 @@ impl FolderView {
             // the picture: the selected one drew as an empty box, Discord thread 1584598267558232173)
             .when(selected && !renaming_here, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.accent).bg(photo_wash(theme::selected_item(&p, cx)))))
             .when_some(sync_mark, |d, mark| {
-                d.child(mark.absolute().right(px(6.)).bottom(px(6.)).size(px(22.)).rounded_full().bg(gpui::black().opacity(0.55)).justify_center())
+                d.child(mark.absolute().right(px(6.)).bottom(px(6.)).size(px(22.)).rounded_full().bg(gpui::black().opacity(0.8)).justify_center())
             })
             // F2: the name box sits along the picture's bottom edge
             .when_some(rename_input, |d, inp| {
