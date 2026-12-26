@@ -4,7 +4,7 @@ name: Test build x64
 # to try the change on a PC without the Rust toolchain and Visual Studio's build tools.
 on:
   push:
-    branches: [sync-icons-testbuild2]
+    branches: [sync-icons-testbuild3]
   workflow_dispatch:
 
 jobs:
